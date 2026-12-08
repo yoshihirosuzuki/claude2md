@@ -1,0 +1,104 @@
+# Turns on GitHub auto-merge (merge commit) for Dependabot pull requests that
+# contain only patch or minor updates. Anything else is left for a human to
+# merge: major updates, updates whose type Dependabot could not tell, and pull
+# requests that are not a single signed commit by Dependabot (for example, when
+# someone has pushed a commit to the branch). On those, auto-merge is turned off
+# if an earlier run had turned it on.
+name: Dependabot auto-merge
+
+on: pull_request
+
+permissions: {}
+
+# One run at a time per pull request, so that a later run sees what an earlier
+# run did to auto-merge.
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  auto-merge:
+    name: auto-merge
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    # Workflow runs triggered by Dependabot get a read-only GITHUB_TOKEN unless
+    # the workflow raises the permissions here.
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Fetch Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@v3
+
+      - name: Turn auto-merge on or off
+        # Also runs when the metadata step fails, so that auto-merge turned on
+        # by an earlier run is turned off.
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NODE_ID: ${{ github.event.pull_request.node_id }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          UPDATED_DEPENDENCIES: ${{ steps.metadata.outputs.updated-dependencies-json }}
+          ENABLE_AUTO_MERGE: >-
+            mutation($id: ID!, $head: GitObjectID!) {
+              enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: MERGE, expectedHeadOid: $head}) { clientMutationId }
+            }
+          DISABLE_AUTO_MERGE: >-
+            mutation($id: ID!) {
+              disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId }
+            }
+        run: |
+          eligible=true
+          read_failed=0
+          # Every updated dependency must be a patch or minor update. The
+          # update-type output is not enough: it is the highest known type and
+          # ignores dependencies whose type is unknown.
+          if ! jq -e 'length > 0 and all(.[]; .updateType == "version-update:semver-patch" or .updateType == "version-update:semver-minor")' <<< "$UPDATED_DEPENDENCIES" > /dev/null; then
+            echo "Not every updated dependency is a patch or minor update."
+            eligible=false
+          fi
+          # fetch-metadata reads the metadata from the first commit only, so it
+          # describes the whole pull request only when that is the only commit.
+          # That commit must also be the head of this event; if the pull request
+          # has moved on, the run for the newer event decides.
+          if ! commits=$(gh api "repos/$REPO/pulls/$PR_NUMBER/commits"); then
+            echo "::error::Could not read the commits of the pull request."
+            read_failed=1
+            commits='[]'
+          fi
+          if ! jq -e --arg head "$HEAD_SHA" 'length == 1 and .[0].sha == $head and .[0].author.login == "dependabot[bot]" and .[0].commit.verification.verified == true' <<< "$commits" > /dev/null; then
+            echo "The pull request is not a single signed Dependabot commit at $HEAD_SHA."
+            eligible=false
+          fi
+          # Read the current state rather than the event payload, which may
+          # predate what an earlier run did.
+          if ! auto_merge_on=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json autoMergeRequest --jq '.autoMergeRequest != null'); then
+            echo "::error::Could not read whether auto-merge is on."
+            read_failed=1
+            auto_merge_on=unknown
+          fi
+
+          if [ "$eligible" = true ] && [ "$auto_merge_on" = false ]; then
+            # gh pr merge --auto is not used: when the pull request is not
+            # blocked (for example, CI is still running but main requires no
+            # status check), it merges at once instead of turning on auto-merge.
+            # expectedHeadOid names the commit checked above; the schema
+            # describes it only as "The expected head OID of the pull request".
+            gh api graphql -f query="$ENABLE_AUTO_MERGE" -f id="$PR_NODE_ID" -f head="$HEAD_SHA"
+            echo "Turned on auto-merge."
+          elif [ "$eligible" = true ]; then
+            # The pull request qualifies, so auto-merge may stay on even when
+            # its state could not be read; the step still fails below.
+            echo "Left auto-merge as it is (on: $auto_merge_on)."
+          elif [ "$auto_merge_on" != false ]; then
+            # Also tried when the state could not be read, to fail safe.
+            gh api graphql -f query="$DISABLE_AUTO_MERGE" -f id="$PR_NODE_ID"
+            echo "Turned off auto-merge."
+          else
+            echo "Left auto-merge off."
+          fi
+          exit "$read_failed"
