@@ -9,8 +9,65 @@ permissions:
   contents: read
 
 jobs:
+  # Decides whether the heavy jobs must run, and checks that ci-result covers
+  # every job. A workflow-level paths filter is not used: it would skip the
+  # whole workflow, and the required ci-result check would then stay pending
+  # and block a pull request that only changes Markdown.
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.classify.outputs.code }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # On a pull request, HEAD is the merge commit GitHub creates for it,
+          # and depth 2 brings its first parent, the tip of the base branch.
+          fetch-depth: 2
+          persist-credentials: false
+
+      # ci-result only sees the jobs listed in its needs, so a job left out
+      # there could fail without failing the required check.
+      - name: Check that ci-result needs every other job
+        shell: bash
+        run: |
+          missing=$(yq -o=json '.jobs' .github/workflows/ci.yml |
+            jq -r '(keys - ["ci-result"]) - .["ci-result"].needs | .[]')
+          if [ -n "$missing" ]; then
+            echo "::error::ci-result does not list these jobs in needs: $missing"
+            exit 1
+          fi
+
+      - name: Classify changed files
+        id: classify
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" != pull_request ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # --no-renames lists both sides of a rename, so renaming a Go file to
+          # .md still counts as a code change.
+          files=$(git diff --no-renames --name-only HEAD^1 HEAD)
+          echo "Changed files:"
+          echo "$files"
+          non_markdown=$(echo "$files" | grep -v -E '\.md$' || true)
+          # Markdown under testdata/ is test input: go test compares output
+          # against internal/render/testdata/expected/*.md.
+          test_data=$(echo "$files" | grep -E '(^|/)testdata/' || true)
+          if [ -n "$files" ] && [ -z "$non_markdown" ] && [ -z "$test_data" ]; then
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          fi
+
   test:
     name: test (${{ matrix.os }}, go ${{ matrix.go }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -51,6 +108,8 @@ jobs:
 
   lint:
     name: lint
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -66,3 +125,41 @@ jobs:
         uses: golangci/golangci-lint-action@v9
         with:
           version: v2.14.0
+
+  # The only job to require as a status check on main. Every other job in this
+  # workflow must be listed in needs.
+  ci-result:
+    name: ci-result
+    needs: [changes, test, lint]
+    # always() makes this job run even when the workflow run is cancelled, so
+    # that it can report the cancellation as a failure. It must not be skipped:
+    # GitHub counts a skipped job as passing for a required status check.
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the results of the other jobs
+        shell: bash
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          code=$(jq -r '.changes.outputs.code' <<< "$NEEDS")
+          results=$(jq -r 'to_entries[] | [.key, .value.result] | @tsv' <<< "$NEEDS")
+          if [ -z "$results" ]; then
+            echo "::error::No job results to check"
+            exit 1
+          fi
+          failed=0
+          while IFS=$'\t' read -r job result; do
+            echo "$job: $result"
+            if [ "$result" = success ]; then
+              continue
+            fi
+            # A job other than changes may be skipped only because changes found
+            # nothing but Markdown. Any other skip means something went wrong.
+            if [ "$result" = skipped ] && [ "$job" != changes ] && [ "$code" = false ]; then
+              continue
+            fi
+            echo "::error::$job finished as $result"
+            failed=1
+          done <<< "$results"
+          exit "$failed"
